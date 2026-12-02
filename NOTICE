@@ -1,0 +1,14 @@
+The DJI wire-format implementation in src/wire.py adapts OpenCineDJI for
+Python on Linux. The OpenPocketCine protocol handbook informed this project.
+
+OpenCine
+Copyright 2026 Erik Sutton and OpenCine contributors
+
+OpenPocketCine
+Copyright 2026 Erik Sutton and OpenPocketCine contributors
+
+These upstream works are licensed under the Apache License, Version 2.0.
+The license text is included in LICENSES/Apache-2.0.txt.
+
+DJI, Osmo, Osmo Pocket and Mimo are trademarks of SZ DJI Technology Co., Ltd.,
+used for identification only.
