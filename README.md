@@ -29,6 +29,7 @@ Run `./pocket-ctl` to see the user service status and control it, including whil
 | Key | Action |
 | --- | --- |
 | F5 / F6 / F7 | Start / stop / restart the webcam service |
+| F8 | Reconnect the Pocket while keeping the virtual webcam open |
 | W | View the camera SSID, join status, camera IP and laptop Wi-Fi address. Press P to show or hide the password. |
 | L | View the Bluetooth command log. Use the arrow keys to scroll and End to return to the newest entry. |
 | O | View Wi-Fi operations and camera replies. Use the arrow keys to scroll and End to return to the newest entry. |
@@ -47,6 +48,7 @@ The main panel, `pocket-ctl status` and `pocket-ctl wifi` show the camera's curr
 
 ```sh
 pocket-ctl status
+pocket-ctl reconnect
 pocket-ctl wifi
 pocket-ctl wifi --show-password
 pocket-ctl ble-log
@@ -72,6 +74,10 @@ pocket-ctl source preview
 ```
 
 The four tracking values are the box center (x, y), width and height in fractions of the frame. The origin is at the top left. The remote polls the camera for subject lock once a second. A shell start or stop command waits up to three seconds for confirmation of the requested state.
+
+After turning the Pocket back on, leave the webcam service running. In preview it first looks for the paired Pocket on the original Wi-Fi network. If that search fails, it scans for a fresh Bluetooth advertisement from the same camera. When the Pocket appears, the service pairs with it and sends the saved Wi-Fi settings again. Automatic Bluetooth attempts are spaced at least 30 seconds apart. The V4L2 output holds the last frame until fresh video arrives. If the camera asks for approval, confirm on its screen.
+
+Use `pocket-ctl wifi-log --follow` to watch recovery or `pocket-ctl status` to check for video. **F8** or `pocket-ctl reconnect` requests an immediate retry. If you start the service while the Pocket is off, it waits for the camera to appear over Bluetooth.
 
 Wi-Fi settings are available during Bluetooth setup. The status shows when the service has prepared the credentials, written the join command and received the camera's reply. The laptop interface and address identify the local side of the connection. Password display is available on request from the running service to the same Linux user.
 

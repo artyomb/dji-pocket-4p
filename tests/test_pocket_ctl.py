@@ -64,6 +64,28 @@ class ServiceControlTests(unittest.TestCase):
         request.assert_called_once_with("stop")
         systemctl.assert_not_called()
 
+    def test_reconnect_uses_service_socket_even_without_camera(self):
+        with (patch("pocket_ctl.request", side_effect=[{"supports_reconnect": True},
+                                                      {"message": "Запрошено переподключение камеры."}]) as req,
+              patch("pocket_ctl.systemctl") as systemctl):
+            code, output = self.cli("reconnect")
+        self.assertEqual(code, 0)
+        self.assertIn("Запрошено", output)
+        self.assertEqual([x.args for x in req.call_args_list],
+                         [("wifi", pocket_ctl.DIAG_SOCKET), ("reconnect", pocket_ctl.DIAG_SOCKET)])
+        systemctl.assert_not_called()
+
+    def test_reconnect_can_assist_an_already_running_older_service(self):
+        helper = subprocess.CompletedProcess([], 0, "промежуточный статус\nКамера подключена.\n", "")
+        with (patch("pocket_ctl.request", return_value={"stage": "восстановление Wi-Fi"}),
+              patch("pocket_ctl.subprocess.run", return_value=helper) as run,
+              patch("pocket_ctl.systemctl") as systemctl):
+            code, output = self.cli("reconnect")
+        self.assertEqual(code, 0)
+        self.assertIn("Камера подключена.", output)
+        self.assertEqual(run.call_args.args[0][-1].name, "rejoin_preview.py")
+        systemctl.assert_not_called()
+
     def test_wifi_log_lists_only_wifi_events_in_journal_order(self):
         result = subprocess.CompletedProcess([], 0, "WIFI t RX\nBLE t TX\nWIFI t TX\n", "")
         with patch("pocket_ctl.subprocess.run", return_value=result) as run:

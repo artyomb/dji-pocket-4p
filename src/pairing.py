@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from bleak import BleakScanner
+from bleak.exc import BleakBluetoothNotAvailableError
 
 from diagnostics import ble_log, diagnostics
 from gatt import camera_gatt
@@ -16,6 +17,14 @@ def local_identity():
     # Give this Linux user a repeatable, installation-specific camera pairing ID.
     machine = Path("/etc/machine-id").read_text().strip()
     return uuid.uuid5(uuid.NAMESPACE_URL, f"pocket-webcam/{machine}/{os.getuid()}").hex.encode()
+
+
+class CameraNotFound(RuntimeError):
+    pass
+
+
+class CameraPairingUnavailable(RuntimeError):
+    pass
 
 
 async def find_camera(target):
@@ -29,9 +38,10 @@ async def find_camera(target):
                 matches.append(device)
         elif "pocket4" in name.lower().replace(" ", ""):
             matches.append(device)
+    if not matches:
+        raise CameraNotFound("Power on the Pocket and close other camera apps.")
     if len(matches) != 1:
-        raise RuntimeError("Power on the Pocket and close other camera apps." if not matches else
-                           "Select one camera with --camera: " + ", ".join(d.address for d in matches))
+        raise RuntimeError("Select one camera with --camera: " + ", ".join(d.address for d in matches))
     return matches[0]
 
 
@@ -68,6 +78,8 @@ async def paired_link(device):
             if status == b"\x00\x02":
                 print("Approve the connection on the camera touchscreen now.", flush=True)
                 reply = await receive(lambda r: pairing_event(r) and r[10] == 0x46, 90)
+            elif status == b"\x00\x03":
+                raise CameraPairingUnavailable("Camera declined pairing (0003).")
             elif status != b"\x00\x01":
                 raise RuntimeError(f"Camera declined pairing ({status.hex()}).")
         if reply[10] == 0x46:
@@ -101,17 +113,27 @@ async def paired_link(device):
             pulse.cancel()
             await asyncio.gather(pulse, return_exceptions=True)
 
+
 class CameraBluetooth:
-    """Keep the live publisher's paired connection available for the next source."""
+    """Track the paired Pocket across stream interruptions and source changes."""
 
     def __init__(self, target):
         self.target = target
         self.address = None
         self.stack = contextlib.AsyncExitStack()
         self.exchange = None
+        self.next_auto_join = 0
 
-    async def connect(self):
-        device = None
+    async def advertised_device(self):
+        loop = asyncio.get_running_loop()
+        if not self.address or loop.time() < self.next_auto_join:
+            return None
+        device = await BleakScanner.find_device_by_address(self.address, timeout=4)
+        if device is not None:
+            self.next_auto_join = loop.time() + 30
+        return device
+
+    async def connect(self, device=None, *, wait_for_device=False):
         if self.exchange is not None:
             # While leaving RTMP the radio can ignore the first request. Repeat
             # the read-only query on the same connection before rediscovering.
@@ -125,11 +147,22 @@ class CameraBluetooth:
                     break
             await self.close()
             device = await BleakScanner.find_device_by_address(self.address, timeout=2.5)
-        if device is None:
-            device = await find_camera(self.target)
-        self.exchange = await self.stack.enter_async_context(paired_link(device))
-        self.address = device.address
-        return self.exchange
+        while True:
+            try:
+                if device is None:
+                    device = await find_camera(self.address or self.target)
+                self.exchange = await self.stack.enter_async_context(paired_link(device))
+            except (CameraNotFound, CameraPairingUnavailable, BleakBluetoothNotAvailableError,
+                    ConnectionError, TimeoutError) as error:
+                if not wait_for_device:
+                    raise
+                diagnostics.fields["stage"] = "ожидание Pocket по Bluetooth"
+                ble_log(f"WAIT {str(error) or type(error).__name__}")
+                device = None
+                await asyncio.sleep(30 if isinstance(error, CameraPairingUnavailable) else 3)
+                continue
+            self.address = device.address
+            return self.exchange
 
     async def close(self):
         self.exchange = None

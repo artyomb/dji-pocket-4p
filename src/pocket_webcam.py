@@ -102,7 +102,7 @@ async def run_source(args, device, modes, bluetooth):
     identity = None
     if modes.current[0] == "preview":
         try:
-            exchange = await bluetooth.connect()
+            exchange = await bluetooth.connect(wait_for_device=True)
             identity = await join_for_preview(exchange, ssid, password)
         finally:
             await bluetooth.close()
@@ -112,12 +112,40 @@ async def run_source(args, device, modes, bluetooth):
         if identity is None:
             publisher = LivePublisher(bluetooth, modes)
             lifetime.push_async_callback(publisher.close)
-        await reconnect_stream(args, webcam, modes, (ssid, password, local, iface), identity, publisher)
+        manual = asyncio.Event()
+        requested = False
+
+        def reconnect():
+            nonlocal requested
+            if requested or (manual.is_set() and not modes.ready):
+                return "Переподключение камеры уже выполняется."
+            requested = True
+            session.cancel()
+            return "Запрошено переподключение камеры."
+
+        diagnostics.on_reconnect = reconnect
+        try:
+            while True:
+                session = asyncio.create_task(reconnect_stream(
+                    args, webcam, modes, (ssid, password, local, iface), identity, publisher, bluetooth, manual))
+                try:
+                    await session
+                    return
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling() or not requested:
+                        raise
+                    requested = False
+                    manual.set()
+                    modes.ready = False
+                    diagnostics.fields["stage"] = "переподключение камеры"
+                    protocol_log("WIFI", "RECONNECT по команде пульта")
+        finally:
+            diagnostics.on_reconnect = None
 
 
-async def reconnect_stream(args, webcam, modes, network_settings, identity, publisher):
+async def reconnect_stream(args, webcam, modes, network_settings, identity, publisher, bluetooth, manual):
     ssid, password, local, iface = network_settings
-    retry_delay = 0
+    retry_delay = 1 if manual.is_set() else 0
     while True:
         async with contextlib.AsyncExitStack() as session:
             try:
@@ -129,7 +157,28 @@ async def reconnect_stream(args, webcam, modes, network_settings, identity, publ
                     diagnostics.network(ssid, password, local, iface)
                     diagnostics.fields["stage"] = "поиск камеры после обрыва"
                 if identity is not None:
-                    link = await session.enter_async_context(preview_link(local, iface, identity, args.camera_ip))
+                    try:
+                        link = await session.enter_async_context(preview_link(local, iface, identity, args.camera_ip))
+                    except (OSError, RuntimeError):
+                        if not retry_delay:
+                            raise
+                        device = None
+                        if not manual.is_set():
+                            device = await bluetooth.advertised_device()
+                            if device is None:
+                                raise
+                            protocol_log("WIFI", "RECONNECT знакомая Pocket появилась по Bluetooth")
+                        diagnostics.fields["stage"] = "подключение камеры к Wi-Fi через Bluetooth"
+                        try:
+                            exchange = await bluetooth.connect(device)
+                            await join_for_preview(exchange, ssid, password, expected_identity=identity)
+                        except (OSError, RuntimeError, BleakError):
+                            # The next attempt starts with Wi-Fi discovery again.
+                            manual.clear()
+                            raise
+                        finally:
+                            await bluetooth.close()
+                        link = await session.enter_async_context(preview_link(local, iface, identity, args.camera_ip))
                     fd = None
                 else:
                     link, fd = await session.enter_async_context(
@@ -158,6 +207,7 @@ async def reconnect_stream(args, webcam, modes, network_settings, identity, publ
                         raise
                     if modes.ready:
                         retry_delay = 0
+                        manual.clear()
                     reason = error
         modes.ready = False
         retry_delay = min(10, max(1, retry_delay * 2))
@@ -198,7 +248,7 @@ class LivePublisher:
             protocol_log("WIFI", "RECONNECT камера приняла команду запуска RTMP по Wi-Fi")
 
     async def start_ble(self, ssid, password, url, peer):
-        probe = asyncio.create_task(self.bluetooth.connect())
+        probe = asyncio.create_task(self.bluetooth.connect(wait_for_device=self.identity is None))
         try:
             if self.identity is not None:
                 await asyncio.wait((probe, peer), return_when=asyncio.FIRST_COMPLETED)

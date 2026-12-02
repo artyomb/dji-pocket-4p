@@ -66,8 +66,10 @@ async def wifi_identity(exchange):
     return identity
 
 
-async def join_for_preview(exchange, ssid, password):
+async def join_for_preview(exchange, ssid, password, *, expected_identity=None):
     identity = await wifi_identity(exchange)
+    if expected_identity is not None and identity != expected_identity:
+        raise ConnectionError("Ответила другая камера Pocket.")
     # Select the shooting mode first; changing it after association can drop Wi-Fi.
     with contextlib.suppress(TimeoutError):
         result = await exchange(8, 2, 0xe1, b"\1", seconds=3)

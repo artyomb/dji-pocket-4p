@@ -28,6 +28,7 @@ def ble_log(message):
 
 class Diagnostics:
     def __init__(self):
+        self.on_reconnect = None
         self.prepare(None)
 
     def prepare(self, profile):
@@ -40,7 +41,7 @@ class Diagnostics:
         self.password = password
 
     def snapshot(self, reveal=False):
-        data = self.fields.copy()
+        data = dict(self.fields, supports_reconnect=True)
         if self.password is not None:
             data["password"] = display_text(self.password) if reveal else "••••••••"
         return data
@@ -86,9 +87,14 @@ class Diagnostics:
             if not same_user(writer.get_extra_info("socket")):
                 return
             cmd = await asyncio.wait_for(reader.readline(), 2)
-            if cmd not in (b"wifi\n", b"wifi-password\n"):
+            if cmd == b"reconnect\n":
+                message = self.on_reconnect() if self.on_reconnect else "Служба уже устанавливает соединение."
+                reply = {"message": message}
+            elif cmd in (b"wifi\n", b"wifi-password\n"):
+                reply = self.snapshot(reveal=cmd == b"wifi-password\n")
+            else:
                 return
-            writer.write(json.dumps(self.snapshot(reveal=cmd == b"wifi-password\n")).encode() + b"\n")
+            writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
         except (OSError, ValueError, TimeoutError):
             pass

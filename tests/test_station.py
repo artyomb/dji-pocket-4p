@@ -67,6 +67,12 @@ class StationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await anext(preview_hosts(local, "wlan0", b"", ipaddress.IPv4Address(invalid)))
 
+    async def test_preview_rejoin_checks_identity_before_network_settings(self):
+        exchange = AsyncMock(return_value=b"\0" + packed(b"other-pocket"))
+        with self.assertRaises(ConnectionError):
+            await join_for_preview(exchange, b"test-network", b"test", expected_identity=b"paired-pocket")
+        exchange.assert_awaited_once_with(7, 7, 7)
+
     async def test_preview_uses_only_the_paired_camera_on_a_shared_network(self):
         async def candidates(*args):
             yield "192.0.2.19"

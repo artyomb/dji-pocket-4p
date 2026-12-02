@@ -2,11 +2,14 @@ import asyncio
 import contextlib
 import errno
 import ipaddress
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from pocket_webcam import LivePublisher, run_source
+from diagnostics import diagnostics
+from pocket_ctl import reconnect_camera
 
 
 class ReconnectTests(unittest.IsolatedAsyncioTestCase):
@@ -14,6 +17,7 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.args = SimpleNamespace(network="test-network", interface="wlan0", camera_ip=None)
         self.modes = SimpleNamespace(current=("preview", "auto"), ready=False)
         self.bluetooth = AsyncMock()
+        self.bluetooth.advertised_device.return_value = None
         self.network = (b"test-network", b"test", ipaddress.IPv4Interface("192.0.2.10/24"), "wlan0")
         self.wlan = self.enterContext(patch("pocket_webcam.wlan", return_value=self.network))
         self.join = self.enterContext(patch("pocket_webcam.join_for_preview", new=AsyncMock(return_value=b"Pocket")))
@@ -51,10 +55,40 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
             await run_source(self.args, "webcam", self.modes, self.bluetooth)
         self.assertEqual(closed, [self.network[2], new_local])
         self.bluetooth.connect.assert_awaited_once()
+        self.bluetooth.advertised_device.assert_not_awaited()
         self.join.assert_awaited_once()
         self.output.assert_called_once_with("webcam")
         self.assertEqual([x.args[0] for x in self.sleep.await_args_list], [1, 2, 4])
         self.wlan.assert_called_with("test-network", "wlan0", activate=False)
+
+    async def test_preview_automatically_rejoins_when_paired_camera_advertises(self):
+        device = Mock()
+        self.bluetooth.advertised_device.side_effect = [None, device]
+        link = Mock()
+        link.sock.getpeername.return_value = ("192.0.2.21", 9004)
+        connections = iter((link, None, None, link))
+
+        @contextlib.asynccontextmanager
+        async def preview(*args):
+            found = next(connections)
+            if found is None:
+                raise ConnectionError("camera absent from Wi-Fi")
+            yield found
+
+        async def stream(webcam, modes, link, native_fd):
+            if self.join.await_count == 1:
+                modes.ready = True
+                raise ConnectionError("camera powered off")
+            modes.ready = True
+
+        with patch("pocket_webcam.preview_link", preview), patch("pocket_webcam.stream", stream):
+            await run_source(self.args, "webcam", self.modes, self.bluetooth)
+        self.assertTrue(self.modes.ready)
+        self.assertEqual(self.bluetooth.connect.await_count, 2)
+        self.bluetooth.connect.assert_awaited_with(device)
+        self.join.assert_awaited_with(self.bluetooth.connect.return_value, b"test-network",
+                                      b"test", expected_identity=b"Pocket")
+        self.output.assert_called_once_with("webcam")
 
     async def test_live_reopens_publisher_in_selected_mode(self):
         self.modes.current = ("1080p30", "1280x720@25")
@@ -76,6 +110,62 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(LivePublisher, "connect", live), patch("pocket_webcam.stream", stream):
             await run_source(self.args, "webcam", self.modes, self.bluetooth)
         self.assertEqual(attempts, [self.modes.current] * 2)
+
+    async def test_manual_reconnect_interrupts_recovery_and_keeps_writer(self):
+        waiting = asyncio.Event()
+        resumed = asyncio.Event()
+        joining = asyncio.Event()
+        finish_join = asyncio.Event()
+        async def join(*args, expected_identity=None):
+            if expected_identity is not None:
+                joining.set()
+                await finish_join.wait()
+            return b"Pocket"
+        self.join.side_effect = join
+        link = Mock()
+        link.sock.getpeername.return_value = ("192.0.2.20", 9004)
+        attempts = 0
+
+        @contextlib.asynccontextmanager
+        async def preview(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                # Automatic Wi-Fi discovery is busy while the camera is offline.
+                waiting.set()
+                await asyncio.Future()
+            if attempts == 3:
+                raise ConnectionError("camera needs to rejoin Wi-Fi")
+            yield link
+
+        async def stream(device, modes, link, native_fd):
+            modes.ready = True
+            if attempts == 1:
+                raise ConnectionError("camera powered off")
+            resumed.set()
+            await asyncio.Future()
+
+        socket_dir = self.enterContext(tempfile.TemporaryDirectory())
+        endpoint = socket_dir + "/diagnostics.sock"
+        with (patch("pocket_webcam.preview_link", preview), patch("pocket_webcam.stream", stream),
+              patch("diagnostics.DIAG_SOCKET", endpoint), patch("pocket_ctl.DIAG_SOCKET", endpoint)):
+            await self.enterAsyncContext(diagnostics.serve())
+            task = asyncio.create_task(run_source(self.args, "webcam", self.modes, self.bluetooth))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                self.assertIn("Запрошено", await asyncio.to_thread(reconnect_camera))
+                await asyncio.wait_for(joining.wait(), 2)
+                self.assertIn("уже выполняется", await asyncio.to_thread(reconnect_camera))
+                finish_join.set()
+                await asyncio.wait_for(resumed.wait(), 2)
+                self.join.assert_awaited_with(self.bluetooth.connect.return_value, b"test-network",
+                                              b"test", expected_identity=b"Pocket")
+                self.output.assert_called_once_with("webcam")
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertIsNone(diagnostics.on_reconnect)
 
     async def test_local_output_error_is_reported(self):
         @contextlib.asynccontextmanager
@@ -121,7 +211,8 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         publisher.identity = b"paired-pocket"
         peer = asyncio.get_running_loop().create_future()
         cancelled = asyncio.Event()
-        async def offline():
+        async def offline(*, wait_for_device):
+            self.assertFalse(wait_for_device)
             peer.set_result("192.0.2.21")
             try:
                 await asyncio.Future()

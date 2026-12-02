@@ -3,6 +3,7 @@
 import argparse
 import curses
 import json
+from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -102,6 +103,21 @@ def camera_status():
         return {}
 
 
+def reconnect_camera():
+    settings = request("wifi", DIAG_SOCKET)
+    if settings.get("supports_reconnect"):
+        return request("reconnect", DIAG_SOCKET)["message"]
+    # A running pre-upgrade service still owns the reader's webcam device.
+    # Its preview recovery loop can take over once the Pocket rejoins Wi-Fi.
+    src = Path(__file__).resolve().parent
+    print("Если Pocket запросит сопряжение, подтвердите его на экране камеры.", flush=True)
+    result = subprocess.run([src.parent / ".venv/bin/python", src / "rejoin_preview.py"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Не удалось подключить камеру.")
+    return result.stdout.strip().splitlines()[-1]
+
+
 def wifi_settings(reveal=False):
     try:
         return request("wifi-password" if reveal else "wifi", DIAG_SOCKET)
@@ -126,7 +142,8 @@ def camera_ip_row(state):
 
 
 def journal_args(channel, follow=False):
-    return ["journalctl", "--user", "-u", UNIT, "--no-pager", "-o", "cat", "-n", "80",
+    return ["journalctl", "--user", "-u", UNIT, "-u", "dji-pocket-bluetooth-watch.service",
+            "--no-pager", "-o", "cat", "-n", "80",
             f"--grep=^{channel} ", "--follow" if follow else "--reverse"]
 
 
@@ -264,9 +281,17 @@ def panel(screen):
     note = ""
     note_until = next_poll = 0
     next_service_poll = 0
+    reconnect_job = None
     command = None
     while True:
         now = time.monotonic()
+        if reconnect_job is not None and reconnect_job.poll() is not None:
+            output, _ = reconnect_job.communicate()
+            messages = output.splitlines()
+            note = messages[-1] if messages else "Попытка переподключения завершена."
+            reconnect_job = None
+            note_until = now + 5
+            next_poll = next_service_poll = 0
         if now >= next_service_poll:
             service, service_label = service_status()
             wifi = wifi_settings()
@@ -290,7 +315,7 @@ def panel(screen):
         line(0, "DJI Pocket 4 Pro", curses.A_BOLD)
         line(1, f"{'Служба':<15}{service_label}")
         line(2, f"{'Видео':<15}{video_label(state, service)}")
-        line(3, "F5 запустить службу   F6 остановить   F7 перезапустить")
+        line(3, "F5 старт службы   F6 стоп   F7 перезапуск   F8 переподключить камеру")
         line(4, f"{'Wi-Fi':<15}{wifi_label(wifi)}")
         for y, (label, value) in enumerate([camera_ip_row(state), *rows(state)], 5):
             line(y, f"{label:<15}{value}")
@@ -308,7 +333,13 @@ def panel(screen):
         if key in ("q", "Q", "й", "Й", "\x1b"):
             break
         key = key.lower() if isinstance(key, str) else key
-        if key in SERVICE_KEYS:
+        if key == curses.KEY_F8:
+            command = None
+            if reconnect_job is None:
+                reconnect_job = subprocess.Popen([sys.executable, __file__, "reconnect"], text=True,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            note, note_until = "Переподключение… Подтвердите запрос на Pocket, если он появится.", now + 5
+        elif key in SERVICE_KEYS:
             command = None
             try:
                 # The panel keeps refreshing while systemd runs the job.
@@ -332,13 +363,22 @@ def main():
     parser = argparse.ArgumentParser(description="Пульт DJI Pocket. Без аргументов открывает панель.")
     parser.add_argument("command", nargs="?", choices=("status", *DIRECTIONS, "center", "stop",
                                                        "zoom", "zoom-in", "zoom-out", "source", "output", "track", "service",
-                                                       "wifi", *LOG_CHANNELS))
+                                                       "wifi", "reconnect", *LOG_CHANNELS))
     parser.add_argument("values", nargs="*", help="service [status | start | stop | restart], track [center | off | X Y W H], zoom 1.5, source 1080p30, output auto")
     parser.add_argument("--show-password", action="store_true", help="показать пароль в pocket-ctl wifi")
     parser.add_argument("--follow", "-f", action="store_true", help="следить за журналом ble-log или wifi-log")
     args = parser.parse_args()
     if (args.show_password and args.command != "wifi") or (args.follow and args.command not in LOG_CHANNELS):
         parser.error("--show-password применим к wifi, --follow — к ble-log и wifi-log.")
+    if args.command == "reconnect":
+        if args.values:
+            parser.error("reconnect не принимает аргументов.")
+        try:
+            print(reconnect_camera())
+        except (OSError, RuntimeError, ValueError) as err:
+            print(f"Переподключение недоступно ({err}).", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "wifi" or args.command in LOG_CHANNELS:
         if args.values:
             parser.error(f"{args.command} не принимает позиционных аргументов.")
